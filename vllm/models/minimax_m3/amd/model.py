@@ -129,6 +129,7 @@ from vllm.models.minimax_m3.amd.indexer_nvfp4 import (
     init_rocm_nvfp4_indexer_decode_cp,
 )
 from vllm.models.minimax_m3.amd.nvfp4_experts import (
+    is_checkpoint_nvfp4_moe,
     keep_nvfp4_experts,
     nvfp4_moe_supported,
 )
@@ -591,7 +592,11 @@ class MiniMaxM3MoE(nn.Module):
                 ckpt_names=("w1", "w2", "w3"),
                 prefix=f"{prefix}.experts",
             )
-        if keep_nvfp4:
+        # ModelOpt NVFP4 experts (e.g. MIXED_PRECISION) select a ROCm backend on
+        # their own, so the HIP kernels can take them over after construction.
+        if keep_nvfp4 or (
+            nvfp4_moe_supported() and is_checkpoint_nvfp4_moe(self.experts)
+        ):
             keep_nvfp4_experts(self.experts)
 
     @staticmethod

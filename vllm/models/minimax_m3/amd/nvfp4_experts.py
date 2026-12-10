@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""NVFP4 routed experts of MiniMax-M3.1 checkpoints on the AITER HIP kernels.
+"""NVFP4 routed experts of MiniMax-M3 checkpoints on the AITER HIP kernels.
 
-The routed experts ship as NVFP4 (`moe_quant_algo: NVFP4`). Without
+MiniMax-M3.1 ships compressed-tensors NVFP4 experts (`moe_quant_algo: NVFP4`);
+ModelOpt checkpoints (e.g. `MIXED_PRECISION` with NVFP4 experts) store the same
+packed codes and E4M3 block-16 scales plus a decode multiplier. Without
 `--quantization-config.moe`, gfx950 feeds the checkpoint NVFP4 weights to
 `aiter.ops.moe_nvfp4` for every T; no modular kernel, so SP prefill is off.
 `--quantization-config.moe mxfp4|mxfp8` re-quantizes them online instead.
@@ -10,6 +12,8 @@ The routed experts ship as NVFP4 (`moe_quant_algo: NVFP4`). Without
 The kernels return the unscaled routed sum (the runner applies the routed
 scaling) and hard-code SwiGLU-OAI with alpha 1.702, beta 1 and limit 7.
 """
+
+from typing import NamedTuple
 
 import torch
 
@@ -19,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.config import FUSED_MOE_UNQUANTIZED_CO
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4a4_nvfp4 import (  # noqa: E501
     CompressedTensorsW4A4Nvfp4MoEMethod,
 )
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
 from vllm.platforms.rocm import on_gfx950
 
 logger = init_logger(__name__)
@@ -26,13 +31,58 @@ logger = init_logger(__name__)
 _SWIGLU_ALPHA = 1.702
 _SWIGLU_BETA = 1.0
 _SWIGLU_LIMIT = 7.0
-# Checkpoint parameters of CompressedTensorsW4A4Nvfp4MoEMethod.create_weights.
-_CKPT_PARAMS = tuple(
-    f"{w}_{p}"
-    for w in ("w13", "w2")
-    for p in ("weight_packed", "weight_scale", "weight_global_scale")
-    + ("input_global_scale",)
-)
+
+
+class _Layout(NamedTuple):
+    """Checkpoint parameter suffixes of an NVFP4 MoE method."""
+
+    codes: str
+    scale: str
+    global_scale: str
+    input_scale: str
+    # Compressed-tensors stores the encode scale (dequant = q * s / g); ModelOpt
+    # stores the decode multiplier (dequant = q * s * g).
+    invert_global: bool
+
+
+_LAYOUTS = {
+    "compressed-tensors": _Layout(
+        codes="weight_packed",
+        scale="weight_scale",
+        global_scale="weight_global_scale",
+        input_scale="input_global_scale",
+        invert_global=True,
+    ),
+    "modelopt": _Layout(
+        codes="weight",
+        scale="weight_scale",
+        global_scale="weight_scale_2",
+        input_scale="input_scale",
+        invert_global=False,
+    ),
+}
+
+
+def nvfp4_moe_tensors(layer, layout: str) -> tuple[torch.Tensor, ...]:
+    """(w13 codes, w13 scales, w2 codes, w2 scales, w13 multiplier, w2
+    multiplier) of `layer`, with dequant = code * scale * multiplier."""
+    lo = _LAYOUTS[layout]
+
+    def param(w: str, name: str) -> torch.Tensor:
+        return getattr(layer, f"{w}_{name}").data
+
+    def multiplier(w: str) -> torch.Tensor:
+        g = param(w, lo.global_scale).float()
+        return 1.0 / g if lo.invert_global else g
+
+    return (
+        param("w13", lo.codes),
+        param("w13", lo.scale),
+        param("w2", lo.codes),
+        param("w2", lo.scale),
+        multiplier("w13"),
+        multiplier("w2"),
+    )
 
 
 def nvfp4_moe_supported() -> bool:
@@ -72,10 +122,12 @@ def _check_layer(layer) -> None:
         )
 
 
-class MiniMaxM3NvFp4HipMoEMethod(CompressedTensorsW4A4Nvfp4MoEMethod):
-    """Checkpoint NVFP4 experts on `aiter.ops.moe_nvfp4`."""
+class _NvFp4HipMoEMixin:
+    """Checkpoint NVFP4 experts on `aiter.ops.moe_nvfp4` (methods copied into
+    single-inheritance subclasses by `_hip_method`)."""
 
     nvfp4_weights = None
+    _layout: str
 
     @property
     def is_monolithic(self) -> bool:
@@ -94,18 +146,12 @@ class MiniMaxM3NvFp4HipMoEMethod(CompressedTensorsW4A4Nvfp4MoEMethod):
         from aiter.ops.moe_nvfp4 import NvFp4MoeWeights
 
         _check_layer(layer)
-        # Dequant = code * scale / global_scale.
-        self.nvfp4_weights = NvFp4MoeWeights(
-            layer.w13_weight_packed.data,
-            layer.w13_weight_scale.data,
-            layer.w2_weight_packed.data,
-            layer.w2_weight_scale.data,
-            1.0 / layer.w13_weight_global_scale.data.float(),
-            1.0 / layer.w2_weight_global_scale.data.float(),
-        )
+        self.nvfp4_weights = NvFp4MoeWeights(*nvfp4_moe_tensors(layer, self._layout))
         # NvFp4MoeWeights holds shuffled copies.
-        for name in _CKPT_PARAMS:
-            delattr(layer, name)
+        for w in ("w13", "w2"):
+            for name in _LAYOUTS[self._layout][:4]:
+                if hasattr(layer, f"{w}_{name}"):
+                    delattr(layer, f"{w}_{name}")
         self.moe_quant_config = FUSED_MOE_UNQUANTIZED_CONFIG
         layer._already_called_process_weights_after_loading = True
 
@@ -123,13 +169,40 @@ class MiniMaxM3NvFp4HipMoEMethod(CompressedTensorsW4A4Nvfp4MoEMethod):
         return moe_nvfp4(self.nvfp4_weights, x, topk_ids, topk_weights)
 
 
+def _hip_method(base, layout: str) -> type:
+    # Single inheritance: keep_nvfp4_experts swaps __class__ on a live object,
+    # which a second base class would reject (different object layout).
+    attrs = {
+        k: v for k, v in vars(_NvFp4HipMoEMixin).items() if not k.startswith("__")
+    }
+    return type(f"MiniMaxM3{base.__name__}Hip", (base,), {**attrs, "_layout": layout})
+
+
+MiniMaxM3NvFp4HipMoEMethod = _hip_method(
+    CompressedTensorsW4A4Nvfp4MoEMethod, "compressed-tensors"
+)
+MiniMaxM3ModelOptNvFp4HipMoEMethod = _hip_method(ModelOptNvFp4FusedMoE, "modelopt")
+
+
+_HIP_METHODS = {
+    CompressedTensorsW4A4Nvfp4MoEMethod: MiniMaxM3NvFp4HipMoEMethod,
+    ModelOptNvFp4FusedMoE: MiniMaxM3ModelOptNvFp4HipMoEMethod,
+}
+
+
+def is_checkpoint_nvfp4_moe(experts) -> bool:
+    return type(experts.routed_experts.quant_method) in _HIP_METHODS
+
+
 def keep_nvfp4_experts(experts) -> None:
     """Route `experts` (a `FusedMoEFactory` runner with checkpoint NVFP4
     experts) through the HIP kernels. Call before weight loading."""
     qm = experts.routed_experts.quant_method
-    if type(qm) is not CompressedTensorsW4A4Nvfp4MoEMethod:
+    if type(qm) not in _HIP_METHODS:
         raise ValueError(f"MiniMax-M3 NVFP4 HIP MoE: unexpected {type(qm).__name__}")
-    qm.__class__ = MiniMaxM3NvFp4HipMoEMethod
+    if getattr(qm, "csf_scales", False):
+        raise NotImplementedError("MiniMax-M3 NVFP4 HIP MoE: CSF-compressed scales")
+    qm.__class__ = _HIP_METHODS[type(qm)]
     logger.info_once(
         "MiniMax-M3 NVFP4 routed experts: AITER moe_nvfp4 for every T. Prefill "
         "(large T) may be slower than with --quantization-config.moe mxfp4"
