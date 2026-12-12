@@ -207,3 +207,64 @@ def keep_nvfp4_experts(experts) -> None:
         "MiniMax-M3 NVFP4 routed experts: AITER moe_nvfp4 for every T. Prefill "
         "(large T) may be slower than with --quantization-config.moe mxfp4"
     )
+
+
+class NvFp4GlueMoe:
+    """The MiniMax-M3 glue's routed-MoE interface (`glue.aiter_moe.AiterMoe`)
+    on checkpoint NVFP4 experts: the glue's fused decode step hands in its
+    normed bf16 rows and top-k (routed scaling already in the weights), and
+    `aiter.ops.moe_nvfp4` sorts and runs both stages itself. The shared expert
+    stays separate (the NVFP4 stages take no extra dense expert); SP prefill
+    all-gathers the normed bf16 rows (`sp_input`) and runs `run_bf16`."""
+
+    # SP prefill all-gathers the normed bf16 rows (no prequantized FP4 input)
+    sp_input = "bf16"
+
+    def __init__(self, quant_method, topk: int) -> None:
+        self.qm = quant_method
+        self.topk = topk
+
+    @classmethod
+    def from_moe_module(cls, moe) -> "NvFp4GlueMoe":
+        qm = moe.experts.routed_experts.quant_method
+        if getattr(qm, "nvfp4_weights", None) is None:
+            raise ValueError("NVFP4 HIP experts without weights")
+        return cls(qm, moe.experts.routed_experts.moe_config.experts_per_token)
+
+    def metadata(self, m: int, exact: bool = False):
+        return None, torch.bfloat16
+
+    def describe(self, m: int, exact: bool = False) -> str:
+        return f"M={m} AITER moe_nvfp4 (W4A16, own sort)"
+
+    def decode_refusal(self, m: int, exact: bool = False) -> str | None:
+        return None
+
+    def sp_refusal(self, m: int) -> str | None:
+        import os
+
+        if os.environ.get("VLLM_MINIMAX_NVFP4_GLUE_SP", "1") != "1":
+            return "VLLM_MINIMAX_NVFP4_GLUE_SP=0"
+        return None
+
+    def scatter_deferrable(self, m: int) -> bool:
+        return False
+
+    def run_sorted(self, md, q_dtype_a, hidden, sorted7, ids, w, a1=None,
+                   a1_scale=None, shared=None, scatter=None) -> torch.Tensor:
+        from aiter.ops.moe_nvfp4 import moe_nvfp4
+
+        if shared is not None or scatter is not None or a1 is not None:
+            raise ValueError("NVFP4 glue MoE: no fused shared expert / scatter / FP4 rows")
+        return moe_nvfp4(self.qm.nvfp4_weights, hidden, ids, w)
+
+    def run_prequant(self, *args, **kwargs):
+        raise ValueError("NVFP4 glue MoE: SP prefill takes bf16 rows (run_bf16)")
+
+    def run_bf16(self, x, ids, w) -> torch.Tensor:
+        """SP prefill: all-gathered normed bf16 rows [S, H] and top-k with the
+        routed scale folded in -> the routed partial [S, H]."""
+        from aiter.ops.moe_nvfp4 import moe_nvfp4
+
+        return moe_nvfp4(self.qm.nvfp4_weights, x, ids, w)
+

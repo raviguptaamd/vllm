@@ -59,6 +59,14 @@ def _tp_agree(ok: bool, group) -> bool:
     return tp_agree(ok, group.cpu_group)
 
 
+def _nvfp4_experts(moe) -> bool:
+    """`moe`'s routed experts run checkpoint NVFP4 on aiter.ops.moe_nvfp4."""
+    from vllm.models.minimax_m3.amd.nvfp4_experts import _HIP_METHODS
+
+    qm = getattr(moe.experts.routed_experts, "quant_method", None)
+    return type(qm) in _HIP_METHODS.values()
+
+
 class M3Glue:
     @classmethod
     def create(cls, model, vllm_config) -> M3Glue | None:
@@ -111,17 +119,12 @@ class M3Glue:
             layer.block_sparse_moe.shared_experts is None for layer in layers
         ):
             reasons.append("no MoE layers or fused shared experts")
-        from vllm.models.minimax_m3.amd.nvfp4_experts import MiniMaxM3NvFp4HipMoEMethod
-
-        experts = [layer.block_sparse_moe.experts for layer in layers]
-        if any(
-            isinstance(
-                getattr(getattr(e, "routed_experts", e), "quant_method", None),
-                MiniMaxM3NvFp4HipMoEMethod,
-            )
-            for e in experts
-        ):
-            reasons.append("NVFP4 routed experts (AITER moe_nvfp4, not A16W4)")
+        kinds = {
+            type(layer.block_sparse_moe.experts.routed_experts.quant_method)
+            for layer in layers
+        }
+        if len(kinds) > 1:
+            reasons.append("mixed routed-expert formats across layers")
         return reasons
 
     def __init__(self, model, vllm_config) -> None:
@@ -221,6 +224,8 @@ class M3Glue:
             for layer in self.layers
         }
         self.shared_fused = fmts.pop() if len(fmts) == 1 else None
+        if any(_nvfp4_experts(layer.block_sparse_moe) for layer in self.layers):
+            self.shared_fused = None  # moe_nvfp4 takes no extra dense expert
         for layer in self.layers:  # SP: all-gathers in layer order on every rank
             self.shared[layer.layer_id] = build_shared_weights(
                 layer.block_sparse_moe.shared_experts,
@@ -355,12 +360,15 @@ class M3Glue:
 
     # ------------------------------------------------------------ tuned rows
     def aiter_moe(self, layer):
+        from vllm.models.minimax_m3.amd.nvfp4_experts import NvFp4GlueMoe
+
         moe = self._moe.get(layer.layer_id)
         if moe is None:
             from .aiter_moe import AiterMoe
 
             mod = layer.block_sparse_moe
-            moe = getattr(mod, "_m3_aiter_moe", None) or AiterMoe.from_moe_module(mod)
+            cls = NvFp4GlueMoe if _nvfp4_experts(mod) else AiterMoe
+            moe = getattr(mod, "_m3_aiter_moe", None) or cls.from_moe_module(mod)
             self._moe[layer.layer_id] = moe
         return moe
 
