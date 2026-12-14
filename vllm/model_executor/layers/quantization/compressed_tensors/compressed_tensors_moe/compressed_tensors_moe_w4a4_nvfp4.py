@@ -16,6 +16,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEQuantConfig,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import UnfinalizedMoEOutput
+from vllm.model_executor.layers.fused_moe.oracle.base import (
+    resolve_moe_activation_key,
+)
 from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
     NvFp4MoeBackend,
     convert_to_nvfp4_moe_kernel_format,
@@ -73,7 +76,9 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
         # FC1 input scheme; a per-token one (``kNvfp4DynamicToken``) replaces
         # the checkpoint's static input scales. Only the backends that quantize
         # the input themselves accept it, so selection enforces the invariant.
-        self.activation_key: QuantKey | None = None if use_a16 else activation_key
+        self.activation_key = resolve_moe_activation_key(
+            None if use_a16 else activation_key
+        )
         self.per_token_activation = is_dynamic_per_token_outer_scale(
             self.activation_key
         )

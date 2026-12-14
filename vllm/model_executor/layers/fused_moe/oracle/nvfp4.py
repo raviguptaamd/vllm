@@ -57,6 +57,7 @@ class NvFp4MoeBackend(Enum):
     MARLIN = "MARLIN"
     HUMMING = "HUMMING"
     EMULATION = "EMULATION"
+    AITER = "AITER"
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
     # No compute backend: requantization sources only dequantize weights.
     NONE = "NONE"
@@ -168,6 +169,12 @@ def backend_to_kernel_cls(
         )
 
         return [Nvfp4QuantizationEmulationTritonExperts]
+    elif backend == NvFp4MoeBackend.AITER:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
+            AiterNvFp4Experts,
+        )
+
+        return [AiterNvFp4Experts]
     elif backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
         from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (  # noqa: E501
             FlashInferMoeEpExperts,
@@ -191,6 +198,7 @@ def map_nvfp4_backend(runner_backend: MoEBackend) -> NvFp4MoeBackend:
         "marlin": NvFp4MoeBackend.MARLIN,
         "humming": NvFp4MoeBackend.HUMMING,
         "emulation": NvFp4MoeBackend.EMULATION,
+        "aiter": NvFp4MoeBackend.AITER,
     }
     if backend := mapping.get(runner_backend):
         return backend
@@ -266,6 +274,7 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.VLLM_CUTLASS,
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.HUMMING,
+        NvFp4MoeBackend.AITER,
         NvFp4MoeBackend.EMULATION,
     ]
     AVAILABLE_BACKENDS = prioritize_humming(AVAILABLE_BACKENDS)
@@ -285,6 +294,7 @@ def select_nvfp4_moe_backend(
         NvFp4MoeBackend.MARLIN,
         NvFp4MoeBackend.EMULATION,
         NvFp4MoeBackend.HUMMING,
+        NvFp4MoeBackend.AITER,
     }
 
     if config.swiglu_limit is not None:
@@ -526,6 +536,24 @@ def convert_to_nvfp4_moe_kernel_format(
         # for other experts - other selection strategies may be used.
         a13_scale = 1.0 / a13_scale.max().to(torch.float32)
         a2_scale = 1.0 / a2_scale.max().to(torch.float32)
+    elif nvfp4_backend == NvFp4MoeBackend.AITER:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
+            shuffle_nvfp4_moe_weights,
+        )
+
+        # The kernel takes separate gate / up global scales: read both from the
+        # checkpoint parameter (compressed-tensors stores the inverse).
+        if hasattr(layer, "w13_weight_global_scale"):
+            w13_scale_2 = 1.0 / layer.w13_weight_global_scale
+        else:
+            w13_scale_2 = layer.w13_weight_scale_2
+        w13_scale_2 = w13_scale_2.float().reshape(w13.shape[0], 2).contiguous()
+        w2_scale_2 = w2_scale_2.float().contiguous()
+        w13, w13_scale, w2, w2_scale = shuffle_nvfp4_moe_weights(
+            w13, w13_scale, w2, w2_scale
+        )
+        a13_scale = None
+        a2_scale = None
     elif nvfp4_backend == NvFp4MoeBackend.FLASHINFER_MOE_EP_CUTEDSL:
         # The megakernel transforms the checkpoint tensors itself at init.
         pass
@@ -572,7 +600,7 @@ def make_nvfp4_moe_quant_config(
             gemm1_beta=getattr(layer, "swiglu_beta", None),
             gemm1_clamp_limit=swiglu_limit,
         )
-    elif backend == NvFp4MoeBackend.MARLIN or (
+    elif backend in (NvFp4MoeBackend.MARLIN, NvFp4MoeBackend.AITER) or (
         backend == NvFp4MoeBackend.B12X and use_a16
     ):
         return nvfp4_w4a16_moe_quant_config(

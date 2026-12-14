@@ -2165,3 +2165,177 @@ def test_aiter_moe_alignment_rule_holds_across_block_m(intermediate, num_tokens)
         intermediate % alignment == 0
     )
     assert _aiter_accepts_intermediate(padded, num_tokens)
+
+
+_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+
+def _dequant_nvfp4(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """[E, N, K/2] E2M1 codes (low nibble first) x [E, N, K/16] E4M3 scales."""
+    lut = torch.tensor(_E2M1_VALUES + tuple(-v for v in _E2M1_VALUES))
+    nibbles = torch.stack((codes & 0xF, codes >> 4), dim=-1).flatten(-2).long()
+    return lut[nibbles] * scales.float().repeat_interleave(16, dim=-1)
+
+
+def _make_nvfp4_swiglu_oai_moe_config(num_experts, topk, hidden_dim, intermediate):
+    from dataclasses import replace
+
+    from tests.kernels.moe.utils import make_dummy_moe_config
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+    return replace(
+        make_dummy_moe_config(
+            num_experts=num_experts,
+            experts_per_token=topk,
+            hidden_dim=hidden_dim,
+            intermediate_size=intermediate,
+            activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        ),
+        swiglu_alpha=1.702,
+        swiglu_beta=1.0,
+        swiglu_limit=7.0,
+    )
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+@pytest.mark.parametrize("checkpoint", ["modelopt", "compressed-tensors"])
+@pytest.mark.parametrize("num_tokens", [1, 64, 1024])
+@override_parallel_groups(SingleRankGroup())
+def test_aiter_nvfp4_moe_matches_dequantized_reference(
+    checkpoint: str,
+    num_tokens: int,
+    monkeypatch: pytest.MonkeyPatch,
+    default_vllm_config,
+    workspace_init,
+):
+    """The NVFP4 W4A16 backend (`aiter.ops.moe_nvfp4`) through the oracle's
+    weight conversion and the modular kernel matches the exactly dequantized
+    checkpoint weights, with distinct gate and up global scales."""
+    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
+        AiterNvFp4Experts,
+    )
+    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
+        NvFp4MoeBackend,
+        convert_to_nvfp4_moe_kernel_format,
+        make_nvfp4_moe_quant_config,
+    )
+    from vllm.model_executor.layers.fused_moe.prepare_finalize import (
+        make_moe_prepare_and_finalize_no_dp_ep,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Static,
+    )
+
+    _enable_aiter_by_global_toggle(monkeypatch)
+    torch.set_default_device("cuda")
+    set_random_seed(0)
+    E, topk, H, inter = 8, 4, 512, 256
+    codes13 = torch.randint(0, 256, (E, 2 * inter, H // 2), dtype=torch.uint8)
+    codes2 = torch.randint(0, 256, (E, H, inter // 2), dtype=torch.uint8)
+    scales13 = (torch.rand(E, 2 * inter, H // 16) + 0.5).to(torch.float8_e4m3fn)
+    scales2 = (torch.rand(E, H, inter // 16) + 0.5).to(torch.float8_e4m3fn)
+    g13 = (torch.rand(E, 2) + 0.5) / (3 * math.sqrt(H))
+    g2 = (torch.rand(E) + 0.5) / (3 * math.sqrt(inter))
+    w13_ref = (
+        _dequant_nvfp4(codes13, scales13) * g13.repeat_interleave(inter, 1)[..., None]
+    )
+    w2_ref = _dequant_nvfp4(codes2, scales2) * g2[:, None, None]
+
+    layer = torch.nn.Module()
+    if checkpoint == "modelopt":
+        layer.w13_weight_scale_2 = torch.nn.Parameter(g13, requires_grad=False)
+    else:
+        layer.w13_weight_global_scale = torch.nn.Parameter(1 / g13, requires_grad=False)
+    w13, w13_scale, w13_scale_2, _, w2, w2_scale, w2_scale_2, _ = (
+        convert_to_nvfp4_moe_kernel_format(
+            NvFp4MoeBackend.AITER,
+            layer,
+            w13=codes13,
+            w13_scale=scales13,
+            w13_scale_2=g13[:, 0].contiguous(),
+            a13_scale=None,
+            w2=codes2,
+            w2_scale=scales2,
+            w2_scale_2=g2,
+            a2_scale=None,
+            is_act_and_mul=True,
+        )
+    )
+    layer.w13_weight, layer.w2_weight = w13, w2
+    quant_config = make_nvfp4_moe_quant_config(
+        NvFp4MoeBackend.AITER, w13_scale, w2_scale, w13_scale_2, w2_scale_2, None, None
+    )
+    moe_config = _make_nvfp4_swiglu_oai_moe_config(E, topk, H, inter)
+    assert AiterNvFp4Experts.is_supported_config(
+        AiterNvFp4Experts,
+        moe_config,
+        kNvfp4Static,
+        None,
+        mk.FusedMoEActivationFormat.Standard,
+    ) == (True, None)
+    experts = AiterNvFp4Experts(moe_config, quant_config)
+    experts.process_weights_after_loading(layer)
+    kernel = mk.FusedMoEKernel(
+        make_moe_prepare_and_finalize_no_dp_ep(use_monolithic=False), experts
+    )
+
+    hidden_states = torch.randn(num_tokens, H, dtype=torch.bfloat16)
+    topk_weights = torch.rand(num_tokens, topk)
+    topk_weights /= topk_weights.sum(dim=-1, keepdim=True)
+    topk_ids = _make_topk_ids(num_tokens, E, topk)
+    out = kernel.apply(
+        hidden_states=hidden_states,
+        w1=w13,
+        w2=w2,
+        topk_weights=topk_weights,
+        topk_ids=topk_ids,
+        activation=MoEActivation.SWIGLUOAI_UNINTERLEAVE,
+        global_num_experts=E,
+        expert_map=None,
+        apply_router_weight_on_input=False,
+    )
+    ref = ref_moe_forward(
+        hidden_states, w13_ref, w2_ref, topk_weights, topk_ids, "swigluoai"
+    )
+    # The top-k rows are summed into the bf16 output: one bf16 rounding per row.
+    atol = topk * 2**-8 * ref.abs().max().item()
+    torch.testing.assert_close(out.float(), ref, atol=atol, rtol=2**-8)
+
+
+@pytest.mark.skipif(not on_gfx950(), reason="gfx950 ROCm only")
+def test_aiter_nvfp4_moe_rejects_unsupported_configs(monkeypatch: pytest.MonkeyPatch):
+    """The kernel's activation epilogue is SwiGLU-OAI (1.702, 1, 7) only, and it
+    takes no fused shared expert slots."""
+    from dataclasses import replace
+
+    import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+    from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
+        AiterNvFp4Experts,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Static,
+    )
+
+    _enable_aiter_by_global_toggle(monkeypatch)
+    config = _make_nvfp4_swiglu_oai_moe_config(8, 4, 512, 256)
+
+    def reason(**changes):
+        return AiterNvFp4Experts.is_supported_config(
+            AiterNvFp4Experts,
+            replace(config, **changes),
+            kNvfp4Static,
+            None,
+            mk.FusedMoEActivationFormat.Standard,
+        )[1]
+
+    assert reason() is None
+    assert "SwiGLU" in reason(swiglu_limit=10.0)
+    assert "intermediate" in reason(intermediate_size=640)
+    monkeypatch.setenv("VLLM_ROCM_USE_AITER_FUSION_SHARED_EXPERTS", "1")
+    _reload_envs()
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    rocm_aiter_ops.refresh_env_variables()
+    assert "shared" in reason()

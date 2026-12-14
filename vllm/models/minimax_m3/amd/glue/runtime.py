@@ -59,6 +59,16 @@ def _tp_agree(ok: bool, group) -> bool:
     return tp_agree(ok, group.cpu_group)
 
 
+def _nvfp4_experts(moe) -> bool:
+    """`moe`'s routed experts run `aiter.ops.moe_nvfp4` (NVFP4 W4A16)."""
+    from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
+        AiterNvFp4Experts,
+    )
+
+    kernel = getattr(moe.experts.routed_experts.quant_method, "moe_kernel", None)
+    return isinstance(getattr(kernel, "fused_experts", None), AiterNvFp4Experts)
+
+
 class M3Glue:
     @classmethod
     def create(cls, model, vllm_config) -> M3Glue | None:
@@ -210,6 +220,8 @@ class M3Glue:
             for layer in self.layers
         }
         self.shared_fused = fmts.pop() if len(fmts) == 1 else None
+        if any(_nvfp4_experts(layer.block_sparse_moe) for layer in self.layers):
+            self.shared_fused = None  # the NVFP4 stages take no dense expert
         for layer in self.layers:  # SP: all-gathers in layer order on every rank
             self.shared[layer.layer_id] = build_shared_weights(
                 layer.block_sparse_moe.shared_experts,
@@ -346,10 +358,11 @@ class M3Glue:
     def aiter_moe(self, layer):
         moe = self._moe.get(layer.layer_id)
         if moe is None:
-            from .aiter_moe import AiterMoe
+            from .aiter_moe import AiterMoe, NvFp4Moe
 
             mod = layer.block_sparse_moe
-            moe = getattr(mod, "_m3_aiter_moe", None) or AiterMoe.from_moe_module(mod)
+            cls = NvFp4Moe if _nvfp4_experts(mod) else AiterMoe
+            moe = getattr(mod, "_m3_aiter_moe", None) or cls.from_moe_module(mod)
             self._moe[layer.layer_id] = moe
         return moe
 

@@ -512,3 +512,56 @@ class AiterMoe:
         return self.run_sorted(
             md, q, a1, sorted7, ids, w, a1=a1, a1_scale=a1_scale, scatter=scatter
         )
+
+
+@dataclass
+class NvFp4Moe:
+    """The routed-MoE interface of `AiterMoe` on NVFP4 experts
+    (`AiterNvFp4Experts`, `aiter.ops.moe_nvfp4`): it takes bf16 rows and the
+    top-k, sorts and runs both stages itself, and takes no fused shared expert.
+    SP prefill all-gathers the normed bf16 rows (`sp_input`)."""
+
+    weights: Any  # aiter.ops.moe_nvfp4.NvFp4MoeWeights
+    topk: int
+    sp_input = "bf16"
+
+    @classmethod
+    def from_moe_module(cls, moe) -> NvFp4Moe:
+        from vllm.model_executor.layers.fused_moe.experts.aiter_nvfp4_moe import (
+            AiterNvFp4Experts,
+        )
+
+        routed = moe.experts.routed_experts
+        fe = getattr(
+            getattr(routed.quant_method, "moe_kernel", None), "fused_experts", None
+        )
+        if not isinstance(fe, AiterNvFp4Experts):
+            raise ValueError(f"routed experts run {type(fe).__name__}, not NVFP4")
+        return cls(fe.weights, fe.moe_config.experts_per_token)
+
+    def metadata(self, m: int, exact: bool = False):
+        return None, torch.bfloat16
+
+    def describe(self, m: int, exact: bool = False) -> str:
+        return f"M={m} aiter.ops.moe_nvfp4 (W4A16, own sort)"
+
+    def decode_refusal(self, m: int, exact: bool = False) -> str | None:
+        return None
+
+    def sp_refusal(self, m: int) -> str | None:
+        return None
+
+    def scatter_deferrable(self, m: int) -> bool:
+        return False
+
+    def run_sorted(self, md, q_dtype_a, hidden, sorted7, ids, w, shared=None):
+        from aiter.ops.moe_nvfp4 import moe_nvfp4
+
+        if shared is not None:
+            raise ValueError("NVFP4 MoE takes no fused shared expert")
+        return moe_nvfp4(self.weights, hidden, ids, w)
+
+    def run_bf16(self, x: torch.Tensor, ids: torch.Tensor, w: torch.Tensor):
+        from aiter.ops.moe_nvfp4 import moe_nvfp4
+
+        return moe_nvfp4(self.weights, x, ids, w)
