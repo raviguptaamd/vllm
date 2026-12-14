@@ -172,9 +172,7 @@ class _NvFp4HipMoEMixin:
 def _hip_method(base, layout: str) -> type:
     # Single inheritance: keep_nvfp4_experts swaps __class__ on a live object,
     # which a second base class would reject (different object layout).
-    attrs = {
-        k: v for k, v in vars(_NvFp4HipMoEMixin).items() if not k.startswith("__")
-    }
+    attrs = {k: v for k, v in vars(_NvFp4HipMoEMixin).items() if not k.startswith("__")}
     return type(f"MiniMaxM3{base.__name__}Hip", (base,), {**attrs, "_layout": layout})
 
 
@@ -250,12 +248,25 @@ class NvFp4GlueMoe:
     def scatter_deferrable(self, m: int) -> bool:
         return False
 
-    def run_sorted(self, md, q_dtype_a, hidden, sorted7, ids, w, a1=None,
-                   a1_scale=None, shared=None, scatter=None) -> torch.Tensor:
+    def run_sorted(
+        self,
+        md,
+        q_dtype_a,
+        hidden,
+        sorted7,
+        ids,
+        w,
+        a1=None,
+        a1_scale=None,
+        shared=None,
+        scatter=None,
+    ) -> torch.Tensor:
         from aiter.ops.moe_nvfp4 import moe_nvfp4
 
         if shared is not None or scatter is not None or a1 is not None:
-            raise ValueError("NVFP4 glue MoE: no fused shared expert / scatter / FP4 rows")
+            raise ValueError(
+                "NVFP4 glue MoE: no fused shared expert / scatter / FP4 rows"
+            )
         return moe_nvfp4(self.qm.nvfp4_weights, hidden, ids, w)
 
     def run_prequant(self, *args, **kwargs):
@@ -267,4 +278,3 @@ class NvFp4GlueMoe:
         from aiter.ops.moe_nvfp4 import moe_nvfp4
 
         return moe_nvfp4(self.qm.nvfp4_weights, x, ids, w)
-
